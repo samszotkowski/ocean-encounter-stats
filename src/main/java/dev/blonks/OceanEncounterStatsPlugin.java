@@ -162,13 +162,14 @@ public class OceanEncounterStatsPlugin extends Plugin
 	private void logEvent(Encounter encounterType)
 	{
 		EncounterStats stat = new EncounterStats(encounterType, ticksWaitingToLog, touchedLand);
-		client.addChatMessage(ChatMessageType.GAMEMESSAGE, "Ocean Encounter", stat.toString(), "Ocean Encounter");
-
-		LOG_DIR.mkdir();
 		final String dataAsString = RuneLiteAPI.GSON.toJson(stat);
+
+		client.addChatMessage(ChatMessageType.GAMEMESSAGE, "Ocean Encounter", dataAsString, "Ocean Encounter");
 		log.info(dataAsString);
+
 		try
 		{
+			LOG_DIR.mkdir();
 			final BufferedWriter file = new BufferedWriter(new FileWriter(LOG_FILE, true));
 			file.append(dataAsString);
 			file.newLine();
