@@ -1,29 +1,31 @@
 package dev.blonks;
 
-import com.google.inject.Provides;
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileWriter;
+import java.io.IOException;
 import javax.inject.Inject;
-
 import dev.blonks.encounter.Encounter;
 import dev.blonks.encounter.EncounterStats;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
-import net.runelite.api.*;
+import net.runelite.api.ChatMessageType;
+import net.runelite.api.Client;
+import net.runelite.api.GameState;
+import net.runelite.api.Player;
+import net.runelite.api.WorldEntity;
+import net.runelite.api.WorldView;
 import net.runelite.api.coords.LocalPoint;
-import net.runelite.api.coords.WorldPoint;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
+import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.NpcSpawned;
 import net.runelite.api.gameval.NpcID;
-import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
-import net.runelite.client.ui.overlay.OverlayManager;
-
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import net.runelite.http.api.RuneLiteAPI;
+import static net.runelite.client.RuneLite.RUNELITE_DIR;
 
 @Slf4j
 @PluginDescriptor(
@@ -34,114 +36,84 @@ public class OceanEncounterStatsPlugin extends Plugin
 	@Inject
 	private Client client;
 
-	@Inject
-	private OceanEncounterStatsConfig config;
-
-	@Inject
-	private OceanEncounterStatsOverlay overlay;
-
-	@Inject
-	private OverlayManager overlayManager;
-
-	@Inject
-	private ConfigManager configManager;
+	private static final File LOG_DIR = new File(RUNELITE_DIR, "ocean-encounters");
+	private static final File LOG_FILE = new File(LOG_DIR, "encounters.log");
 
 	@Getter
-	private int ticksSinceLast = 0;
-	@Getter
-	private int regionBordersSinceLast = 0;
-	@Getter
-	private int tilesSinceLast = 0;
-	@Getter
-	private List<EncounterStats> stats;
-	private int lastRegionId = 0;
-	private WorldPoint lastWorldPoint = null;
-	private final int DEBOUNCE_TICKS = 50;
+	private int ticksSinceLast;
+	private int ticksWaitingToLog;
+	private LocalPoint lastLocation;
+	private boolean touchedLand;
 
 	@Override
-	protected void startUp() throws Exception
+	protected void startUp()
 	{
-		stats = new ArrayList<>();
-		overlayManager.add(overlay);
-	}
-
-	@Override
-	protected void shutDown() throws Exception
-	{
-		overlayManager.remove(overlay);
+		ticksSinceLast = 0;
+		ticksWaitingToLog = 0;
+		lastLocation = null;
+		touchedLand = false;
 	}
 
 	@Subscribe
-	private void onGameTick(GameTick tick) {
-		ticksSinceLast++;
-		var player = client.getLocalPlayer();
-		if (player == null) return;
-		WorldPoint tlwp = getTopLevelWorldPoint(client);
-		if (tlwp == null) return;
-
-		if (lastWorldPoint != null) {
-			tilesSinceLast += lastWorldPoint.distanceTo(tlwp);
-		}
-		lastWorldPoint = tlwp;
-
-		int regionId = tlwp.getRegionID();
-		if (regionId != lastRegionId) {
-			if (lastRegionId != 0) {
-				regionBordersSinceLast++;
-			}
-			lastRegionId = regionId;
-		}
-	}
-
-	public LocalPoint getTopLevelLocalPoint(Client client)
-	{
+	public void onGameTick(GameTick tick) {
 		Player player = client.getLocalPlayer();
-		if (player == null) return null;
-		WorldView wv = player.getWorldView();
-		if (wv.isTopLevel())
-		{
-			return player.getLocalLocation();
-		}
-
-		return client.getTopLevelWorldView()
-				.worldEntities()
-				.byIndex(wv.getId())
-				.transformToMainWorld(client.getLocalPlayer().getLocalLocation());
-	}
-
-	public WorldPoint getTopLevelWorldPoint(Client client)
-	{
-		LocalPoint loc = getTopLevelLocalPoint(client);
-		if (loc == null) return null;
-
-		return WorldPoint.fromLocal(
-				client,
-				getTopLevelLocalPoint(client)
-		);
-	}
-
-	@Subscribe
-	private void onNpcSpawned(NpcSpawned e) {
-		if (ticksSinceLast <= DEBOUNCE_TICKS) {
+		if (player == null) return;
+		int wvid = player.getWorldView().getId();
+		if (wvid == WorldView.TOPLEVEL) {
+			// timer paused on land: keep ticksSinceLast
+			ticksWaitingToLog = 0;
+			lastLocation = null;
+			touchedLand = true;
 			return;
 		}
+
+		WorldEntity we = client.getTopLevelWorldView().worldEntities().byIndex(wvid);
+		LocalPoint currentLocation = we.getTargetLocation();
+		if (!currentLocation.equals(lastLocation))
+		{
+			if (lastLocation != null) {
+				ticksSinceLast++;
+			}
+			lastLocation = currentLocation;
+		}
+//		log.info("{}", ticksSinceLast);
+	}
+
+	@Subscribe
+	public void onChatMessage(ChatMessage e)
+	{
+		if (e.getMessage().contains("ink stout:"))
+		{
+			ticksWaitingToLog = ticksSinceLast;
+			ticksSinceLast = 0;
+		}
+	}
+
+	@Subscribe
+	public void onGameStateChanged(GameStateChanged e)
+	{
+		if (e.getGameState() == GameState.LOGIN_SCREEN || e.getGameState() == GameState.HOPPING)
+		{
+			startUp();
+		}
+	}
+
+	@Subscribe
+	public void onNpcSpawned(NpcSpawned e) {
+		if (ticksWaitingToLog == 0) {
+			return;
+		}
+
 		Encounter encounterType = null;
 		switch (e.getNpc().getId())
 		{
 			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_MAN1_ADRIFT:
-			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_MAN1_PASSENGER:
 			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_MAN2_ADRIFT:
-			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_MAN2_PASSENGER:
 			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_WOMAN1_ADRIFT:
-			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_WOMAN1_PASSENGER:
 			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_WOMAN2_ADRIFT:
-			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_WOMAN2_PASSENGER:
 			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_WOMAN3_ADRIFT:
-			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_WOMAN3_PASSENGER:
 			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_WILSON_ADRIFT:
-			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_WILSON_PASSENGER:
 			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_DOG1_ADRIFT:
-			case NpcID.SAILING_CHANCE_ENCOUNTERS_RESCUE_DOG1_PASSENGER:
 				encounterType = Encounter.CASTAWAY;
 				break;
 			case NpcID.SAILING_CHANCE_ENCOUNTER_LOST_GOODS_CASKET_BEGINNER:
@@ -181,21 +153,30 @@ public class OceanEncounterStatsPlugin extends Plugin
 		}
 
 		if (encounterType != null) {
-			EncounterStats stat = new EncounterStats(encounterType, ticksSinceLast, regionBordersSinceLast, tilesSinceLast);
-			String eventConfig = configManager.getConfiguration("oceanEncounterStats", "encountersExport", String.class);
-			eventConfig += "\n" + stat.toString();
-			configManager.setConfiguration("oceanEncounterStats", "encountersExport", eventConfig);
-			client.addChatMessage(ChatMessageType.GAMEMESSAGE, "Ocean Encounter", stat.toString(), "Ocean Encounter");
-			stats.add(stat);
-			ticksSinceLast = 0;
-			regionBordersSinceLast = 0;
-			tilesSinceLast = 0;
+			logEvent(encounterType);
+			ticksWaitingToLog = 0;
+			touchedLand = false;
 		}
 	}
 
-	@Provides
-    OceanEncounterStatsConfig provideConfig(ConfigManager configManager)
+	private void logEvent(Encounter encounterType)
 	{
-		return configManager.getConfig(OceanEncounterStatsConfig.class);
+		EncounterStats stat = new EncounterStats(encounterType, ticksWaitingToLog, touchedLand);
+		client.addChatMessage(ChatMessageType.GAMEMESSAGE, "Ocean Encounter", stat.toString(), "Ocean Encounter");
+
+		LOG_DIR.mkdir();
+		final String dataAsString = RuneLiteAPI.GSON.toJson(stat);
+		log.info(dataAsString);
+		try
+		{
+			final BufferedWriter file = new BufferedWriter(new FileWriter(LOG_FILE, true));
+			file.append(dataAsString);
+			file.newLine();
+			file.close();
+		}
+		catch (IOException e)
+		{
+			log.warn("Error writing to file {}", LOG_FILE.getAbsolutePath());
+		}
 	}
 }
